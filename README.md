@@ -36,6 +36,21 @@ console.log((await sms.messageStatus(result.messageId)).status);
 
 With CommonJS: `const { Client } = require('macrasms');`
 
+## Scheduling messages
+
+Pass `{ sendAt }` to send later instead of now: a `Date`, a Unix timestamp (seconds or milliseconds), or a string such as `'2026-12-25 09:30'` (Kenya time). It must be at least 2 minutes and at most 90 days ahead. Credits are taken when you schedule and returned if you cancel before the send time.
+
+```js
+const r = await sms.send('0712345678', 'Happy holidays from MYCOMPANY!', { sendAt: '2026-12-25 09:30' });
+console.log(r.scheduled, r.scheduleId, r.sendAt); // true 412 2026-12-25T09:30:00+03:00 (messageId is null)
+
+const s = await sms.scheduled(r.scheduleId);      // status: scheduled, queued, cancelled or failed
+const { upcoming, recent } = await sms.listScheduled();
+await sms.cancelScheduled(r.scheduleId);          // credits come back; ConflictError if it already went out
+```
+
+Once a scheduled message goes out its status becomes `queued` and `messageIds` lists the messages to follow with `messageStatus()`. Messages sent as the shared `Macra` sender ID can only be scheduled between 6:00am and 6:00pm Kenya time.
+
 ## Testing with the sandbox
 
 Every MacraSMS account has a free **test key** (it starts with `test_`) on the [Developer Sandbox](https://sms.macrasms.com/sandbox/) page, available right after sign up, before your sender ID is approved. Use it in place of your API key: this library works exactly the same, but no SMS is sent and no real credit is used. Test sends come out of a separate sandbox balance of 1,000 credits that you can reset at any time, and you can use any sender ID of 3 to 11 letters or numbers.
@@ -77,8 +92,9 @@ try {
 | 400 | `ValidationError` | A required value is missing or invalid |
 | 401 | `AuthenticationError` | The sender ID and API key do not match an approved sender ID |
 | 402 | `InsufficientBalanceError` | Not enough credits (includes the credits required and available) |
-| 403 | `AccountSuspendedError` | The account is suspended |
-| 404 | `NotFoundError` | The message does not exist or belongs to another account |
+| 403 | `AccountSuspendedError` | The account is suspended, or a `Macra` sender ID message is outside 6:00am to 6:00pm |
+| 404 | `NotFoundError` | The message (or scheduled message) does not exist or belongs to another account |
+| 409 | `ConflictError` | The scheduled message already went out or was already cancelled |
 | 429 | `RateLimitError` | Too many requests; wait the number of seconds given |
 | other | `ApiError` | Any other API or network problem |
 

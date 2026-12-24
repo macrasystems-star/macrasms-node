@@ -44,6 +44,43 @@ test('errors map to classes', async () => {
   await assert.rejects(c.send('0712345678', 'x'), (e) => e.required === 4 && e.available === 1);
 });
 
+test('sendAt is sent and the scheduled reply is mapped', async () => {
+  const seen = [];
+  const body = { success: true, scheduled: true, schedule_id: 41, status: 'scheduled', send_at: '2026-12-25T09:30:00+03:00',
+    sender_id: 'T', total_recipients: 1, segments_per_message: 1, credits_deducted: 1, balance_remaining: 9 };
+  const c = new Client('T', 'k', { fetch: fakeFetch(200, body, seen) });
+  const r = await c.send('0712345678', 'Hi', { sendAt: '2026-12-25 09:30' });
+  assert.strictEqual(JSON.parse(seen[0].init.body).send_at, '2026-12-25 09:30');
+  assert.deepStrictEqual([r.scheduled, r.scheduleId, r.messageId, r.sendAt], [true, 41, null, '2026-12-25T09:30:00+03:00']);
+  await c.send('0712345678', 'Hi', { sendAt: new Date('2026-12-25T06:30:00Z') });
+  assert.strictEqual(JSON.parse(seen[1].init.body).send_at, '2026-12-25T06:30:00Z');
+  await c.send('0712345678', 'Hi', { sendAt: 1798180200000 });
+  assert.strictEqual(JSON.parse(seen[2].init.body).send_at, '1798180200');
+  await c.send('0712345678', 'Hi', { sendAt: 1798180200 });
+  assert.strictEqual(JSON.parse(seen[3].init.body).send_at, '1798180200');
+  await c.send('0712345678', 'Hi');
+  assert.ok(!('send_at' in JSON.parse(seen[4].init.body)));
+  await assert.rejects(c.send('0712345678', 'Hi', { sendAt: new Date('nope') }), TypeError);
+});
+
+test('scheduled, listScheduled and cancelScheduled', async () => {
+  const seen = [];
+  const one = { schedule_id: 41, status: 'queued', send_at: '2026-12-25T09:30:00+03:00', sender_id: 'T', total_recipients: 2,
+    credits: 2, message_preview: 'Hi', message_ids: [9001], error: null };
+  const st = await new Client('T', 'k', { fetch: fakeFetch(200, { success: true, ...one }, seen) }).scheduled(41);
+  assert.deepStrictEqual([st.status, st.messageIds], ['queued', [9001]]);
+  assert.ok(seen[0].url.endsWith('/scheduled/?id=41'));
+  const l = await new Client('T', 'k', { fetch: fakeFetch(200, { success: true, upcoming: [one], recent: [] }, seen) }).listScheduled();
+  assert.deepStrictEqual([l.upcoming.length, l.recent.length, l.upcoming[0].scheduleId], [1, 0, 41]);
+  const cr = await new Client('T', 'k', { fetch: fakeFetch(200, { success: true, schedule_id: 41, status: 'cancelled', credits_refunded: 2, balance_remaining: 50 }, seen) }).cancelScheduled(41);
+  assert.deepStrictEqual([cr.creditsRefunded, cr.balanceRemaining], [2, 50]);
+  assert.strictEqual(seen[2].init.method, 'POST');
+  assert.ok(seen[2].url.endsWith('/scheduled/cancel/'));
+  assert.deepStrictEqual(JSON.parse(seen[2].init.body), { id: 41 });
+  await assert.rejects(new Client('T', 'k', { fetch: fakeFetch(409, { success: false, error: 'gone', status: 'queued' }, []) }).cancelScheduled(41),
+    (e) => e instanceof sdk.ConflictError && e.currentStatus === 'queued' && e.status === 409);
+});
+
 test('network error', async () => {
   const c = new Client('T', 'k', { fetch: async () => { throw new Error('down'); } });
   await assert.rejects(c.balance(), sdk.ApiError);

@@ -2,7 +2,7 @@
 /** Official Node.js SDK for the MacraSMS bulk SMS API (https://macrasms.com). No dependencies. */
 
 const DEFAULT_BASE_URL = 'https://sms.macrasms.com/api/v1/';
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 
 class MacraSMSError extends Error {
   constructor(message, status = 0, body = {}) {
@@ -23,9 +23,27 @@ class InsufficientBalanceError extends MacraSMSError {
 class AccountSuspendedError extends MacraSMSError {}
 class NotFoundError extends MacraSMSError {}
 class RateLimitError extends MacraSMSError { get retryAfter() { return this.body.retry_after ?? null; } }
+/** 409: the scheduled message can no longer be cancelled; currentStatus is queued, cancelled or failed. */
+class ConflictError extends MacraSMSError { get currentStatus() { return this.body.status ?? null; } }
 
 const ERRORS = { 400: ValidationError, 401: AuthenticationError, 402: InsufficientBalanceError,
-  403: AccountSuspendedError, 404: NotFoundError, 429: RateLimitError };
+  403: AccountSuspendedError, 404: NotFoundError, 409: ConflictError, 429: RateLimitError };
+
+/** send_at as the API wants it: Date -> ISO 8601, number -> Unix seconds (milliseconds accepted), string as is (Kenya time). */
+function toSendAt(v) {
+  if (v instanceof Date) {
+    if (Number.isNaN(v.getTime())) throw new TypeError('sendAt is an invalid Date');
+    return v.toISOString().replace(/\.\d{3}Z$/, 'Z');
+  }
+  if (typeof v === 'number' && Number.isFinite(v)) return String(Math.floor(v > 1e11 ? v / 1000 : v));
+  if (typeof v === 'string' && v.trim() !== '') return v.trim();
+  throw new TypeError('sendAt must be a Date, a Unix timestamp or a string such as "2026-12-25 09:30" (Kenya time)');
+}
+
+function scheduledFrom(d) {
+  return { scheduleId: d.schedule_id, status: d.status, sendAt: d.send_at, senderId: d.sender_id, totalRecipients: d.total_recipients,
+    credits: d.credits, messagePreview: d.message_preview, messageIds: d.message_ids || [], error: d.error ?? null, raw: d };
+}
 
 const GSM_BASIC = new Set('@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞ\x1bÆæßÉ !"#¤%&\'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà');
 const GSM_EXTENDED = new Set('^{}\\[~]|€');
@@ -57,14 +75,38 @@ class Client {
     if (typeof this._fetch !== 'function') throw new TypeError('fetch is not available: use Node 18+ or pass options.fetch');
   }
 
-  /** Queue a message to one number or many (array or comma separated string). */
-  async send(to, message) {
+  /**
+   * Queue a message to one number or many (array or comma separated string).
+   * Pass { sendAt } to schedule it: a Date, a Unix timestamp, or "2026-12-25 09:30" (Kenya time).
+   * Credits are taken now and returned if you cancelScheduled() before the send time.
+   */
+  async send(to, message, options = {}) {
     const recipients = Array.isArray(to) ? to.map((n) => String(n).trim()).join(',') : String(to || '');
     if (!recipients.trim()) throw new TypeError('at least one recipient is required');
     if (!message) throw new TypeError('message is required');
-    const d = await this._request('POST', '', { recipients, message_text: message });
-    return { messageId: d.message_id, status: d.status, senderId: d.sender_id, totalRecipients: d.total_recipients,
-      segmentsPerMessage: d.segments_per_message, creditsDeducted: d.credits_deducted, balanceRemaining: d.balance_remaining, raw: d };
+    const params = { recipients, message_text: message };
+    if (options && options.sendAt != null) params.send_at = toSendAt(options.sendAt);
+    const d = await this._request('POST', '', params);
+    return { messageId: d.message_id ?? null, status: d.status, senderId: d.sender_id, totalRecipients: d.total_recipients,
+      segmentsPerMessage: d.segments_per_message, creditsDeducted: d.credits_deducted, balanceRemaining: d.balance_remaining,
+      scheduled: Boolean(d.scheduled), scheduleId: d.schedule_id ?? null, sendAt: d.send_at ?? null, raw: d };
+  }
+
+  /** One scheduled send of this account. */
+  async scheduled(scheduleId) {
+    return scheduledFrom(await this._request('GET', 'scheduled/', { id: Number(scheduleId) }));
+  }
+
+  /** { upcoming, recent }: sends still waiting, and those finished in the last 30 days. */
+  async listScheduled() {
+    const d = await this._request('GET', 'scheduled/');
+    return { upcoming: (d.upcoming || d.scheduled || []).map(scheduledFrom), recent: (d.recent || []).map(scheduledFrom) };
+  }
+
+  /** Cancel a scheduled send that has not gone out yet; its credits are returned. Throws ConflictError if too late. */
+  async cancelScheduled(scheduleId) {
+    const d = await this._request('POST', 'scheduled/cancel/', { id: Number(scheduleId) });
+    return { scheduleId: d.schedule_id, status: d.status, creditsRefunded: d.credits_refunded, balanceRemaining: d.balance_remaining, raw: d };
   }
 
   /** Credits left on the account that owns this sender ID. */
@@ -114,4 +156,4 @@ class Client {
 }
 
 module.exports = { Client, segments, VERSION, MacraSMSError, ApiError, ValidationError, AuthenticationError,
-  InsufficientBalanceError, AccountSuspendedError, NotFoundError, RateLimitError };
+  InsufficientBalanceError, AccountSuspendedError, NotFoundError, RateLimitError, ConflictError };
